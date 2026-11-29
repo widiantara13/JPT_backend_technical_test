@@ -10,10 +10,14 @@ import (
 )
 
 type mockOrderRepo struct {
-	lastUserID int64
-	lastItems  []model.CreateOrderItemRequest
-	result     *model.Order
-	err        error
+	lastUserID   int64
+	lastItems    []model.CreateOrderItemRequest
+	lastFilterID *int64
+	lastLookupID int64
+	lastCancelID int64
+	result       *model.Order
+	listResult   []model.Order
+	err          error
 }
 
 func (m *mockOrderRepo) CreateOrder(_ context.Context, userID int64, items []model.CreateOrderItemRequest) (*model.Order, error) {
@@ -33,6 +37,30 @@ func (m *mockOrderRepo) CreateOrder(_ context.Context, userID int64, items []mod
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
 	}, nil
+}
+
+func (m *mockOrderRepo) FindByID(_ context.Context, id int64) (*model.Order, error) {
+	m.lastLookupID = id
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.result, nil
+}
+
+func (m *mockOrderRepo) FindAll(_ context.Context, userID *int64) ([]model.Order, error) {
+	m.lastFilterID = userID
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.listResult, nil
+}
+
+func (m *mockOrderRepo) CancelOrder(_ context.Context, id int64) (*model.Order, error) {
+	m.lastCancelID = id
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.result, nil
 }
 
 func TestOrderService_MergeAndSortAndValidation(t *testing.T) {
@@ -129,5 +157,59 @@ func TestOrderService_MergeAndSortAndValidation(t *testing.T) {
 	})
 	if !errors.Is(err, model.ErrInsufficientStock) {
 		t.Fatalf("expected ErrInsufficientStock, got %v", err)
+	}
+}
+
+func TestOrderService_GetListCancel(t *testing.T) {
+	ctx := context.Background()
+	repo := &mockOrderRepo{
+		result: &model.Order{
+			ID:     1,
+			UserID: 2,
+			Status: model.OrderStatusConfirmed,
+		},
+		listResult: []model.Order{
+			{ID: 1, UserID: 2, Status: model.OrderStatusConfirmed},
+		},
+	}
+	svc := NewOrderService(repo)
+
+	// GetByID: invalid id -> ErrNotFound without calling repo.
+	if _, err := svc.GetByID(ctx, 0); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for id=0, got %v", err)
+	}
+	got, err := svc.GetByID(ctx, 1)
+	if err != nil || got.ID != 1 {
+		t.Fatalf("expected order 1, got %+v, err=%v", got, err)
+	}
+
+	// List: nil filter and valid filter.
+	list, err := svc.List(ctx, nil)
+	if err != nil || len(list) != 1 || repo.lastFilterID != nil {
+		t.Fatalf("unexpected list result: %+v, err=%v", list, err)
+	}
+	uid := int64(2)
+	list, err = svc.List(ctx, &uid)
+	if err != nil || len(list) != 1 || repo.lastFilterID == nil || *repo.lastFilterID != 2 {
+		t.Fatalf("unexpected filtered list result: %+v, err=%v", list, err)
+	}
+	badUID := int64(0)
+	if _, err := svc.List(ctx, &badUID); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for user_id=0, got %v", err)
+	}
+
+	// Cancel: invalid id -> ErrNotFound; valid -> delegates; already cancelled propagates.
+	if _, err := svc.Cancel(ctx, -1); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for id=-1, got %v", err)
+	}
+	repo.result = &model.Order{ID: 1, UserID: 2, Status: model.OrderStatusCancelled}
+	cancelled, err := svc.Cancel(ctx, 1)
+	if err != nil || cancelled.Status != model.OrderStatusCancelled || repo.lastCancelID != 1 {
+		t.Fatalf("expected cancelled order, got %+v, err=%v", cancelled, err)
+	}
+
+	repo.err = model.ErrOrderAlreadyCancelled
+	if _, err := svc.Cancel(ctx, 1); !errors.Is(err, model.ErrOrderAlreadyCancelled) {
+		t.Fatalf("expected ErrOrderAlreadyCancelled, got %v", err)
 	}
 }

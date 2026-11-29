@@ -117,6 +117,8 @@ func (r *stubProductRepo) FindAll(_ context.Context) ([]model.Product, error) {
 type stubOrderRepo struct {
 	users       *stubUserRepo
 	products    *stubProductRepo
+	orders      map[int64]model.Order
+	orderSeq    []int64
 	nextOrderID int64
 	nextItemID  int64
 }
@@ -125,6 +127,8 @@ func newStubOrderRepo(users *stubUserRepo, products *stubProductRepo) *stubOrder
 	return &stubOrderRepo{
 		users:       users,
 		products:    products,
+		orders:      make(map[int64]model.Order),
+		orderSeq:    make([]int64, 0),
 		nextOrderID: 1,
 		nextItemID:  1,
 	}
@@ -184,7 +188,56 @@ func (r *stubOrderRepo) CreateOrder(_ context.Context, userID int64, items []mod
 		r.nextItemID++
 	}
 
+	r.orders[order.ID] = order
+	r.orderSeq = append(r.orderSeq, order.ID)
+
 	return &order, nil
+}
+
+func (r *stubOrderRepo) FindByID(_ context.Context, id int64) (*model.Order, error) {
+	o, ok := r.orders[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: order %d not found", model.ErrNotFound, id)
+	}
+	copyOrder := o
+	copyOrder.Items = append([]model.OrderItem(nil), o.Items...)
+	return &copyOrder, nil
+}
+
+func (r *stubOrderRepo) FindAll(_ context.Context, userID *int64) ([]model.Order, error) {
+	out := make([]model.Order, 0)
+	for _, id := range r.orderSeq {
+		o := r.orders[id]
+		if userID != nil && o.UserID != *userID {
+			continue
+		}
+		copyOrder := o
+		copyOrder.Items = append([]model.OrderItem(nil), o.Items...)
+		out = append(out, copyOrder)
+	}
+	return out, nil
+}
+
+func (r *stubOrderRepo) CancelOrder(_ context.Context, id int64) (*model.Order, error) {
+	o, ok := r.orders[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: order %d not found", model.ErrNotFound, id)
+	}
+	if o.Status == model.OrderStatusCancelled {
+		return nil, fmt.Errorf("%w: order %d is already cancelled", model.ErrOrderAlreadyCancelled, id)
+	}
+	for _, item := range o.Items {
+		p := r.products.products[item.ProductID]
+		p.Stocks += item.Quantity
+		p.UpdatedAt = time.Now()
+		r.products.products[item.ProductID] = p
+	}
+	o.Status = model.OrderStatusCancelled
+	o.UpdatedAt = time.Now()
+	r.orders[id] = o
+	copyOrder := o
+	copyOrder.Items = append([]model.OrderItem(nil), o.Items...)
+	return &copyOrder, nil
 }
 
 func setupTestRouter() *gin.Engine {
@@ -455,5 +508,105 @@ func TestOrderEndpoints(t *testing.T) {
 	prod2Body := decodeBody(t, recProd2)["data"].(map[string]any)
 	if prod2Body["stocks"].(float64) != 1 {
 		t.Fatalf("expected product 2 stocks 1, got %v", prod2Body["stocks"])
+	}
+
+	// GET /api/v1/orders/1 -> 200 with items.
+	rec = performRequest(router, http.MethodGet, "/api/v1/orders/1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 getting order 1, got %d: %s", rec.Code, rec.Body.String())
+	}
+	gotOrder := decodeBody(t, rec)["data"].(map[string]any)
+	if len(gotOrder["items"].([]any)) != 2 {
+		t.Fatalf("expected 2 items on order 1, got %#v", gotOrder["items"])
+	}
+
+	// GET /api/v1/orders/999 -> 404, /abc -> 400.
+	if rec := performRequest(router, http.MethodGet, "/api/v1/orders/999", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing order, got %d", rec.Code)
+	}
+	if rec := performRequest(router, http.MethodGet, "/api/v1/orders/abc", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid order id, got %d", rec.Code)
+	}
+
+	// Seed a second user (ID 2) and second order to test list filtering.
+	if rec := performRequest(router, http.MethodPost, "/api/v1/users", `{"name":"Budi","email":"budi@example.com"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("seed user 2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := performRequest(router, http.MethodPost, "/api/v1/orders", `{"user_id":2,"items":[{"product_id":1,"quantity":1}]}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create order 2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// GET /api/v1/orders (all) -> 2 orders.
+	rec = performRequest(router, http.MethodGet, "/api/v1/orders", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing orders, got %d", rec.Code)
+	}
+	if list := decodeBody(t, rec)["data"].([]any); len(list) != 2 {
+		t.Fatalf("expected 2 orders, got %d", len(list))
+	}
+
+	// GET /api/v1/orders?user_id=2 -> 1 order.
+	rec = performRequest(router, http.MethodGet, "/api/v1/orders?user_id=2", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 filtering orders by user_id, got %d", rec.Code)
+	}
+	if list := decodeBody(t, rec)["data"].([]any); len(list) != 1 {
+		t.Fatalf("expected 1 order for user 2, got %d", len(list))
+	}
+
+	// GET /api/v1/orders?user_id=99 -> empty array.
+	rec = performRequest(router, http.MethodGet, "/api/v1/orders?user_id=99", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for empty filtered list, got %d", rec.Code)
+	}
+	if list := decodeBody(t, rec)["data"].([]any); len(list) != 0 {
+		t.Fatalf("expected 0 orders for user 99, got %d", len(list))
+	}
+
+	// Invalid ?user_id filter -> 400.
+	if rec := performRequest(router, http.MethodGet, "/api/v1/orders?user_id=abc", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-numeric user_id, got %d", rec.Code)
+	}
+	if rec := performRequest(router, http.MethodGet, "/api/v1/orders?user_id=0", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for user_id=0, got %d", rec.Code)
+	}
+
+	// Cancel order 1 -> 200, status CANCELLED, stocks restored (product 1: 1 -> 4, product 2: 1 -> 2).
+	rec = performRequest(router, http.MethodPost, "/api/v1/orders/1/cancel", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 cancelling order 1, got %d: %s", rec.Code, rec.Body.String())
+	}
+	cancelledData := decodeBody(t, rec)["data"].(map[string]any)
+	if cancelledData["status"] != model.OrderStatusCancelled {
+		t.Fatalf("expected status CANCELLED, got %v", cancelledData["status"])
+	}
+	recProd1 = performRequest(router, http.MethodGet, "/api/v1/products/1", "")
+	prod1Body = decodeBody(t, recProd1)["data"].(map[string]any)
+	if prod1Body["stocks"].(float64) != 4 {
+		t.Fatalf("expected product 1 stocks restored to 4, got %v", prod1Body["stocks"])
+	}
+	recProd2 = performRequest(router, http.MethodGet, "/api/v1/products/2", "")
+	prod2Body = decodeBody(t, recProd2)["data"].(map[string]any)
+	if prod2Body["stocks"].(float64) != 2 {
+		t.Fatalf("expected product 2 stocks restored to 2, got %v", prod2Body["stocks"])
+	}
+
+	// Second cancel on order 1 -> 400 and NO double-restock.
+	rec = performRequest(router, http.MethodPost, "/api/v1/orders/1/cancel", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate cancel, got %d: %s", rec.Code, rec.Body.String())
+	}
+	recProd1 = performRequest(router, http.MethodGet, "/api/v1/products/1", "")
+	prod1Body = decodeBody(t, recProd1)["data"].(map[string]any)
+	if prod1Body["stocks"].(float64) != 4 {
+		t.Fatalf("expected product 1 stocks to stay 4 (no double-restock), got %v", prod1Body["stocks"])
+	}
+
+	// Cancel missing / invalid order -> 404 / 400.
+	if rec := performRequest(router, http.MethodPost, "/api/v1/orders/999/cancel", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 cancelling missing order, got %d", rec.Code)
+	}
+	if rec := performRequest(router, http.MethodPost, "/api/v1/orders/abc/cancel", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 cancelling invalid order id, got %d", rec.Code)
 	}
 }

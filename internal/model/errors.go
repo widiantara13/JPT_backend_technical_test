@@ -11,4 +11,6 @@ var (
 	ErrInvalidInput = errors.New("invalid input")
 	// ErrInsufficientStock is returned when a product has less stock than requested.
 	ErrInsufficientStock = errors.New("insufficient stock")
+	// ErrOrderAlreadyCancelled is returned when attempting to cancel an already cancelled order.
+	ErrOrderAlreadyCancelled = errors.New("order is already cancelled")
 )

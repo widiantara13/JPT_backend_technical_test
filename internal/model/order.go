@@ -5,6 +5,8 @@ import "time"
 const (
 	// OrderStatusConfirmed is the default status when an order is successfully created.
 	OrderStatusConfirmed = "CONFIRMED"
+	// OrderStatusCancelled is the status when an order has been cancelled.
+	OrderStatusCancelled = "CANCELLED"
 )
 
 // Order represents an order record along with its line items.

@@ -13,6 +13,9 @@ import (
 // OrderService defines business logic for orders.
 type OrderService interface {
 	Create(ctx context.Context, req model.CreateOrderRequest) (*model.Order, error)
+	GetByID(ctx context.Context, id int64) (*model.Order, error)
+	List(ctx context.Context, userID *int64) ([]model.Order, error)
+	Cancel(ctx context.Context, id int64) (*model.Order, error)
 }
 
 type orderService struct {
@@ -56,4 +59,28 @@ func (s *orderService) Create(ctx context.Context, req model.CreateOrderRequest)
 	})
 
 	return s.repo.CreateOrder(ctx, req.UserID, normalizedItems)
+}
+
+func (s *orderService) GetByID(ctx context.Context, id int64) (*model.Order, error) {
+	if id <= 0 {
+		return nil, model.ErrNotFound
+	}
+
+	return s.repo.FindByID(ctx, id)
+}
+
+func (s *orderService) List(ctx context.Context, userID *int64) ([]model.Order, error) {
+	if userID != nil && *userID <= 0 {
+		return nil, fmt.Errorf("%w: user_id must be a positive integer", model.ErrInvalidInput)
+	}
+
+	return s.repo.FindAll(ctx, userID)
+}
+
+func (s *orderService) Cancel(ctx context.Context, id int64) (*model.Order, error) {
+	if id <= 0 {
+		return nil, model.ErrNotFound
+	}
+
+	return s.repo.CancelOrder(ctx, id)
 }
