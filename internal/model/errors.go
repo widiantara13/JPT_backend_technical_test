@@ -9,4 +9,6 @@ var (
 	ErrEmailAlreadyExists = errors.New("email already exists")
 	// ErrInvalidInput is returned when request validation fails.
 	ErrInvalidInput = errors.New("invalid input")
+	// ErrInsufficientStock is returned when a product has less stock than requested.
+	ErrInsufficientStock = errors.New("insufficient stock")
 )

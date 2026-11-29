@@ -51,16 +51,20 @@ func main() {
 
 	userRepo := repository.NewUserRepository(dbPool)
 	productRepo := repository.NewProductRepository(dbPool)
+	orderRepo := repository.NewOrderRepository(dbPool)
 
 	userSvc := service.NewUserService(userRepo)
 	productSvc := service.NewProductService(productRepo)
+	orderSvc := service.NewOrderService(orderRepo)
 
 	userHandler := handler.NewUserHandler(userSvc)
 	productHandler := handler.NewProductHandler(productSvc)
+	orderHandler := handler.NewOrderHandler(orderSvc)
 
 	v1 := router.Group("/api/v1")
 	userHandler.RegisterRoutes(v1)
 	productHandler.RegisterRoutes(v1)
+	orderHandler.RegisterRoutes(v1)
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.Port,

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -112,16 +114,95 @@ func (r *stubProductRepo) FindAll(_ context.Context) ([]model.Product, error) {
 	return out, nil
 }
 
+type stubOrderRepo struct {
+	users       *stubUserRepo
+	products    *stubProductRepo
+	nextOrderID int64
+	nextItemID  int64
+}
+
+func newStubOrderRepo(users *stubUserRepo, products *stubProductRepo) *stubOrderRepo {
+	return &stubOrderRepo{
+		users:       users,
+		products:    products,
+		nextOrderID: 1,
+		nextItemID:  1,
+	}
+}
+
+func (r *stubOrderRepo) CreateOrder(_ context.Context, userID int64, items []model.CreateOrderItemRequest) (*model.Order, error) {
+	userFound := false
+	for _, u := range r.users.users {
+		if u.ID == userID {
+			userFound = true
+			break
+		}
+	}
+	if !userFound {
+		return nil, fmt.Errorf("%w: user %d not found", model.ErrNotFound, userID)
+	}
+
+	// Validate all items first before mutating any stocks (simulating atomic transaction rollback).
+	var total float64
+	for _, item := range items {
+		p, ok := r.products.products[item.ProductID]
+		if !ok {
+			return nil, fmt.Errorf("%w: product %d not found", model.ErrNotFound, item.ProductID)
+		}
+		if p.Stocks < item.Quantity {
+			return nil, fmt.Errorf("%w: insufficient stock for product %d", model.ErrInsufficientStock, item.ProductID)
+		}
+		total = math.Round((total+p.Price*float64(item.Quantity))*100) / 100
+	}
+
+	now := time.Now()
+	order := model.Order{
+		ID:          r.nextOrderID,
+		UserID:      userID,
+		Status:      model.OrderStatusConfirmed,
+		TotalAmount: total,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		Items:       make([]model.OrderItem, 0, len(items)),
+	}
+	r.nextOrderID++
+
+	for _, item := range items {
+		p := r.products.products[item.ProductID]
+		p.Stocks -= item.Quantity
+		p.UpdatedAt = now
+		r.products.products[item.ProductID] = p
+
+		order.Items = append(order.Items, model.OrderItem{
+			ID:          r.nextItemID,
+			OrderID:     order.ID,
+			ProductID:   p.ID,
+			ProductName: p.Name,
+			Quantity:    item.Quantity,
+			Price:       p.Price,
+		})
+		r.nextItemID++
+	}
+
+	return &order, nil
+}
+
 func setupTestRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
-	userSvc := service.NewUserService(newStubUserRepo())
-	productSvc := service.NewProductService(newStubProductRepo())
+	userRepo := newStubUserRepo()
+	productRepo := newStubProductRepo()
+	orderRepo := newStubOrderRepo(userRepo, productRepo)
+
+	userSvc := service.NewUserService(userRepo)
+	productSvc := service.NewProductService(productRepo)
+	orderSvc := service.NewOrderService(orderRepo)
 
 	v1 := router.Group("/api/v1")
 	NewUserHandler(userSvc).RegisterRoutes(v1)
 	NewProductHandler(productSvc).RegisterRoutes(v1)
+	NewOrderHandler(orderSvc).RegisterRoutes(v1)
 
 	return router
 }
@@ -276,5 +357,103 @@ func TestProductEndpoints(t *testing.T) {
 	data, ok := body["data"].([]any)
 	if !ok || len(data) != 1 {
 		t.Fatalf("expected 1 product, got %#v", body)
+	}
+}
+
+func TestOrderEndpoints(t *testing.T) {
+	router := setupTestRouter()
+
+	// Seed 1 user (ID 1) and 2 products (ID 1, ID 2).
+	if rec := performRequest(router, http.MethodPost, "/api/v1/users", `{"name":"Andi","email":"andi@example.com"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("seed user failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := performRequest(router, http.MethodPost, "/api/v1/products", `{"name":"Mouse","price":100000,"stocks":5}`); rec.Code != http.StatusCreated {
+		t.Fatalf("seed product 1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := performRequest(router, http.MethodPost, "/api/v1/products", `{"name":"Keyboard","price":250000,"stocks":2}`); rec.Code != http.StatusCreated {
+		t.Fatalf("seed product 2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Invalid payloads -> 400.
+	invalidPayloads := []string{
+		`{"user_id":0,"items":[{"product_id":1,"quantity":1}]}`,
+		`{"user_id":1,"items":[]}`,
+		`{"user_id":1,"items":[{"product_id":1,"quantity":0}]}`,
+		`{"user_id":1,"items":[{"product_id":0,"quantity":1}]}`,
+	}
+	for _, payload := range invalidPayloads {
+		rec := performRequest(router, http.MethodPost, "/api/v1/orders", payload)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("payload %s: expected 400, got %d: %s", payload, rec.Code, rec.Body.String())
+		}
+		body := decodeBody(t, rec)
+		if _, ok := body["error"].(string); !ok {
+			t.Fatalf("expected error field, got %#v", body)
+		}
+	}
+
+	// User not found -> 404.
+	rec := performRequest(router, http.MethodPost, "/api/v1/orders", `{"user_id":999,"items":[{"product_id":1,"quantity":1}]}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing user, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Product not found -> 404.
+	rec = performRequest(router, http.MethodPost, "/api/v1/orders", `{"user_id":1,"items":[{"product_id":999,"quantity":1}]}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing product, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Insufficient stock on product 2 should NOT mutate product 1 stock -> 400.
+	rec = performRequest(router, http.MethodPost, "/api/v1/orders", `{"user_id":1,"items":[{"product_id":1,"quantity":2},{"product_id":2,"quantity":3}]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for insufficient stock, got %d: %s", rec.Code, rec.Body.String())
+	}
+	recProd1 := performRequest(router, http.MethodGet, "/api/v1/products/1", "")
+	prod1Body := decodeBody(t, recProd1)["data"].(map[string]any)
+	if prod1Body["stocks"].(float64) != 5 {
+		t.Fatalf("expected product 1 stocks to remain 5 after rollback, got %v", prod1Body["stocks"])
+	}
+
+	// Valid order with duplicate product_id (2 and 1,1) -> merges product 1 qty=2 and sorts ascending -> 201.
+	rec = performRequest(router, http.MethodPost, "/api/v1/orders", `{"user_id":1,"items":[{"product_id":2,"quantity":1},{"product_id":1,"quantity":2},{"product_id":1,"quantity":1}]}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := decodeBody(t, rec)
+	orderData, ok := body["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected data object, got %#v", body)
+	}
+	if orderData["status"] != model.OrderStatusConfirmed {
+		t.Fatalf("expected status CONFIRMED, got %v", orderData["status"])
+	}
+	// Total: (3 * 100000) + (1 * 250000) = 550000.
+	if orderData["total_amount"].(float64) != 550000 {
+		t.Fatalf("expected total_amount 550000, got %v", orderData["total_amount"])
+	}
+	items := orderData["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 merged items, got %d", len(items))
+	}
+	firstItem := items[0].(map[string]any)
+	secondItem := items[1].(map[string]any)
+	if firstItem["product_id"].(float64) != 1 || firstItem["quantity"].(float64) != 3 {
+		t.Fatalf("unexpected first item: %#v", firstItem)
+	}
+	if secondItem["product_id"].(float64) != 2 || secondItem["quantity"].(float64) != 1 {
+		t.Fatalf("unexpected second item: %#v", secondItem)
+	}
+
+	// Verify stocks deducted: product 1 -> 2, product 2 -> 1.
+	recProd1 = performRequest(router, http.MethodGet, "/api/v1/products/1", "")
+	prod1Body = decodeBody(t, recProd1)["data"].(map[string]any)
+	if prod1Body["stocks"].(float64) != 2 {
+		t.Fatalf("expected product 1 stocks 2, got %v", prod1Body["stocks"])
+	}
+	recProd2 := performRequest(router, http.MethodGet, "/api/v1/products/2", "")
+	prod2Body := decodeBody(t, recProd2)["data"].(map[string]any)
+	if prod2Body["stocks"].(float64) != 1 {
+		t.Fatalf("expected product 2 stocks 1, got %v", prod2Body["stocks"])
 	}
 }
