@@ -1,0 +1,4 @@
+.env
+*.exe
+*.out
+JPT_backend_technical_test
