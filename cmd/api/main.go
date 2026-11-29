@@ -12,6 +12,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/widiantara13/JPT_backend_technical_test/internal/config"
 	"github.com/widiantara13/JPT_backend_technical_test/internal/database"
+	"github.com/widiantara13/JPT_backend_technical_test/internal/handler"
+	"github.com/widiantara13/JPT_backend_technical_test/internal/repository"
+	"github.com/widiantara13/JPT_backend_technical_test/internal/service"
 )
 
 func main() {
@@ -45,6 +48,19 @@ func main() {
 			"database": "connected",
 		})
 	})
+
+	userRepo := repository.NewUserRepository(dbPool)
+	productRepo := repository.NewProductRepository(dbPool)
+
+	userSvc := service.NewUserService(userRepo)
+	productSvc := service.NewProductService(productRepo)
+
+	userHandler := handler.NewUserHandler(userSvc)
+	productHandler := handler.NewProductHandler(productSvc)
+
+	v1 := router.Group("/api/v1")
+	userHandler.RegisterRoutes(v1)
+	productHandler.RegisterRoutes(v1)
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.Port,
